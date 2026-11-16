@@ -1,139 +1,127 @@
-import os
-import sys
-import numpy as np
 import argparse
+import io
 import logging
+import sys
 import tarfile
-import shutil
-import subprocess
-logger = logging.getLogger()
-from tqdm import tqdm
+from pathlib import PurePosixPath
+
+import numpy as np
 import pandas as pd
 
-temp_dir=".tmp_exp_analyzer"
 
-def read_csv_files(directory):
-    data = []
-
-    df_list = []
-
-    # Walk through all subdirectories and files
-    for root, _, files in os.walk(directory):
-        csv_files = [file for file in files if file.endswith('.csv')]
-        logger.debug(csv_files)
-        for file in tqdm(csv_files, desc="Processing CSV files"):
-            file_path = os.path.join(root, file)
-            df = pd.read_csv(file_path, index_col=False)
-            df_list.append(df)
-            with open(file_path, 'r') as f:
-                lines = f.readlines()[1:]  # Ignore the first line (headers)
-                cleaned_lines = []
-                for line in lines:
-                    columns = line.split(',')
-                    if len(columns) >= 2:  # Ensure at least two columns exist
-                        cleaned_lines.append(','.join(columns[:2]))  # Use only the first two columns
-                try:
-                    csv_data = np.genfromtxt(cleaned_lines, delimiter=',', dtype=float)
-                    data.append(csv_data)
-                except ValueError as e:
-                    logger.error(f"Error parsing {file_path}: {e}")
-    
-    # Save the merged dataframes to a single csv file
-    df = pd.concat(df_list)
-    df.to_csv("merged_data.csv", index=False)
-    return data
-
-def extract_experiment_data(expfile, temp_dir):    
-    # Step 1: Create the temporary directory
-    os.makedirs(temp_dir, exist_ok=True)
-    
-    # Step 2: Extract the experiment file
-    logger.info(f"Extracting {expfile}")
-    with tarfile.open(expfile, "r:gz") as tar:
-        tar.extractall(temp_dir, members=(m for m in tar if "client" in m.name))
-    logger.debug(f"Contents of {temp_dir}:")
-    logger.debug(os.listdir(temp_dir))
-    logger.info(f"Extracted {expfile}")
-    
-    for root, _, files in os.walk(temp_dir):
-        for file in files:
-            if file.endswith(".tar"):
-                tar_path = os.path.join(root, file)
-                with tarfile.open(tar_path, "r") as tar:
-                    tar.extractall()
-                
-                client_delay_csv = "app/results/client_delay.csv"
-                if os.path.exists(client_delay_csv):
-                    new_csv_name = f"{tar_path}.csv"
-                    os.rename(client_delay_csv, new_csv_name)
-                
-                # Clean up the extracted app directory
-                if os.path.exists("app"):
-                    shutil.rmtree("app")
-
-def cleanup_experiment_data(temp_dir):
-    shutil.rmtree(temp_dir)
+logger = logging.getLogger(__name__)
 
 
-    
+def read_client_metrics(experiment_file):
+    client_frames = []
+    with tarfile.open(experiment_file, "r:gz") as experiment:
+        client_archives = [
+            member
+            for member in experiment.getmembers()
+            if member.isfile()
+            and member.name.endswith(".tar")
+            and len(PurePosixPath(member.name).parts) == 2
+            and PurePosixPath(member.name).parts[0].startswith("client")
+        ]
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Read CSV files from a directory')
-    parser.add_argument('experiment_file', type=str, help='File containing the experiment data (tar.gz)')
+        for member in client_archives:
+            actor = PurePosixPath(member.name).parts[0]
+            nested_archive = experiment.extractfile(member)
+            if nested_archive is None:
+                raise ValueError(f"Unable to read client archive: {member.name}")
 
-    parser.add_argument('-a', '--attack', type=int, help='Attack time in seconds')
-    parser.add_argument('-p', '--postattack', type=int, help='Post time in seconds')
-    parser.add_argument('-d', '--debug', action='store_true', help='Enable debug mode')
+            with tarfile.open(fileobj=nested_archive, mode="r:") as client_tar:
+                csv_member = next(
+                    (
+                        entry
+                        for entry in client_tar.getmembers()
+                        if entry.isfile()
+                        and entry.name in (
+                            "results/client_metrics.csv",
+                            "app/results/client_delay.csv",
+                        )
+                    ),
+                    None,
+                )
+                if csv_member is None:
+                    logger.warning("No client metrics CSV found in %s", member.name)
+                    continue
 
+                csv_file = client_tar.extractfile(csv_member)
+                if csv_file is None:
+                    raise ValueError(f"Unable to read {csv_member.name} in {member.name}")
+                frame = pd.read_csv(io.BytesIO(csv_file.read()))
+
+            required_columns = {"time", "delay (seconds)"}
+            missing_columns = required_columns - set(frame.columns)
+            if missing_columns:
+                raise ValueError(
+                    f"{member.name} is missing CSV columns: {', '.join(sorted(missing_columns))}"
+                )
+
+            frame["time"] = pd.to_numeric(frame["time"], errors="coerce")
+            frame = frame.dropna(subset=["time"]).copy()
+            frame["client"] = actor
+            client_frames.append(frame)
+
+    if not client_frames:
+        raise ValueError("No client metrics CSVs were found in the experiment archive")
+    return pd.concat(client_frames, ignore_index=True)
+
+
+def summarize_clients(data, attack_start, attack_end):
+    numeric_delays = pd.to_numeric(data["delay (seconds)"], errors="coerce")
+    finite_delays = numeric_delays.where(np.isfinite(numeric_delays))
+    intervals = (
+        ("Before", data["time"] < attack_start),
+        ("During", (data["time"] >= attack_start) & (data["time"] < attack_end)),
+        ("After", data["time"] >= attack_end),
+    )
+
+    for label, mask in intervals:
+        delays = finite_delays[mask]
+        valid_delays = delays.dropna()
+        errors = int(delays.isna().sum())
+        mean = valid_delays.mean()
+        mean_text = f"{mean:.3f}" if pd.notna(mean) else "N/A"
+        if label == "Before":
+            interval = f"Before {attack_start:g} seconds"
+        elif label == "During":
+            interval = f"{attack_start:g} - {attack_end:g} seconds"
+        else:
+            interval = f"After {attack_end:g} seconds"
+        logger.info(
+            "Average time for client response (%s): %s - %s errors",
+            interval,
+            mean_text,
+            errors,
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Analyze client response metrics in an experiment archive")
+    parser.add_argument("experiment_file", help="Experiment archive (.tar.gz)")
+    parser.add_argument("-a", "--attack", type=float, default=60, help="Attack start, seconds after experiment start")
+    parser.add_argument("-p", "--postattack", type=float, default=120, help="Attack end, seconds after experiment start")
+    parser.add_argument("-o", "--output", help="Write merged client metrics CSV to this path")
+    parser.add_argument("-d", "--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
-    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format='%(levelname)s - %(message)s')
-    if args.debug:
-        logger.setLevel(logging.DEBUG)
 
-    extract_experiment_data(args.experiment_file, temp_dir)
+    if args.attack < 0 or args.postattack <= args.attack:
+        parser.error("attack end must be greater than a non-negative attack start")
 
-    csv_data = read_csv_files(temp_dir)
+    logging.basicConfig(
+        stream=sys.stdout,
+        level=logging.DEBUG if args.debug else logging.INFO,
+        format="%(levelname)s - %(message)s",
+    )
 
-    # Separate the date of each csv in three groups. The first is the lines where the time (second column) if less than 60, thhe second group is between 60 and 180 and the third is above 180
+    data = read_client_metrics(args.experiment_file)
+    if args.output:
+        data.to_csv(args.output, index=False)
+        logger.info("Merged client metrics written to %s", args.output)
+    summarize_clients(data, args.attack, args.postattack)
 
-    group1_list = []
-    group2_list = []
-    group3_list = []
 
-    preattack = args.attack
-    postattack = args.postattack
-    group1_errors = 0
-    group2_errors = 0
-    group3_errors = 0
-    for data in csv_data:
-        if len(data) == 0:
-            continue
-                
-        group1 = data[data[:, 0] < preattack]
-        group2 = data[(data[:, 0] >= preattack) & (data[:, 0] < postattack)]
-        group3 = data[data[:, 0] >= postattack]
-        
-        group1_list += list(group1[:, 1])        
-        group2_list += list(group2[:, 1])
-        group3_list += list(group3[:, 1])
-
-        group1_errors += np.isnan(group1_list).sum()
-        group2_errors += np.isnan(group2_list).sum()
-        group3_errors += np.isnan(group3_list).sum()
-
-        # Drop nan values
-        group1_list = [x for x in group1_list if str(x) != 'nan']
-        group2_list = [x for x in group2_list if str(x) != 'nan']
-        group3_list = [x for x in group3_list if str(x) != 'nan']
-
-    # Calculate the mean of each group
-    group1_mean = np.mean(group1_list, axis=0)
-    group2_mean = np.mean(group2_list, axis=0)
-    group3_mean = np.mean(group3_list, axis=0)
-
-    # get the number of NAN values in group2
-    logger.info(f'Average time for client response (Before {preattack} seconds)    : {group1_mean:.3f} - {group1_errors} errors')
-    logger.info(f'Average time for client response ({preattack} - {postattack} seconds)      : {group2_mean:.3f} - {group2_errors} errors')
-    logger.info(f'Average time for client response (After {postattack} seconds)     : {group3_mean:.3f} - {group3_errors} errors')
-
-    cleanup_experiment_data(temp_dir)
+if __name__ == "__main__":
+    main()

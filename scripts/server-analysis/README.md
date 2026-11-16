@@ -1,27 +1,73 @@
-# Análise de dados do servidor
+# Análise integrada de experimento
 
-> ![IMPORTANT] Os comandos abaixo presumem um ambiente Linux com Python3, para essa finalidade uma imagem de container para as ferramentas de análise é provida no passo 3. Usuário avançados podem também optar por instalar as dependencias Python3 diretamente num ambiente Linux como Ubuntu 24.04.
+O script `experiment_analyzer.sh` analisa os PCAPNGs do `webserver` e os CSVs
+de métricas dos node actors cujo nome começa com `client`. Ele executa:
 
-1) Baixe o arquivo `.tar.gz` e copie o mesmo para esta pasta
+- médias de tempo de resposta e contagem de erros antes, durante e depois do
+  intervalo de ataque;
+- vazão capturada em Mbps por segundo;
+- gráfico combinado da vazão e da distribuição temporal dos erros dos clientes.
+
+Todos os comandos abaixo executam dentro do Podman; Python e as demais
+dependências não precisam estar instaladas no host.
+
+## Experimento 390
+
+Defina os caminhos absolutos do checkout deste repositório e do arquivo do
+experimento. Para o experimento 390 do laboratório:
 
 ```bash
-MY_EXP_DURATION=300
-MY_EXP_FILE=experiment_847.tar.gz
-cp ~/Downloads/$MY_EXP_FILE .
-
+ANALYSIS_REPO=/caminho/para/dataset-mentored-iot
+EXP_FILE=/caminho/para/experiment_390.tar.gz
 ```
 
-2) Utilize um ambiente com Python3 e execute o script de análise
-
-> [!NOTE] Abaixo um exemplo utilizando a imagem Docker pré-construída
+Execute o analisador usando duração de 180 segundos e ataque entre T+60s e
+T+120s:
 
 ```bash
-sudo docker run --rm -it \
-    -v .:/app ghcr.io/khalilsantana/dataset-mentored-iot-2024 \
-    /app/scripts/server-analysis/experiment_analyzer.sh ../../$MY_EXP_FILE $MY_EXP_DURATION
+podman run --rm \
+    -v "$ANALYSIS_REPO:/app" \
+    -v "$EXP_FILE:/data/experiment_390.tar.gz:ro" \
+    ghcr.io/khalilsantana/dataset-mentored-iot-2024 \
+    /app/scripts/server-analysis/experiment_analyzer.sh \
+    /data/experiment_390.tar.gz 180 60 120
 ```
 
-3) Observe os resultados, em `scripts/server-analysis/output_${TIMESTAMP}.png`
+A captura e os dados dos clientes deste experimento cobrem aproximadamente
+147s e 139s desde o início, respectivamente. A duração de 180s mantém toda a
+amostra disponível na janela analisada; o restante do gráfico ficará sem
+dados. O PNG é salvo em `scripts/server-analysis/output_1s_<data-hora>.png`.
 
+## Outros experimentos
 
-![alt text](../../img/C2-Vazão-e-pacotes.png)
+O script recebe quatro argumentos posicionais:
+
+```text
+experiment_analyzer.sh <arquivo.tar.gz> <duração-segundos> <início-ataque-segundos> <fim-ataque-segundos>
+```
+
+Exemplo para um experimento diferente, com ataque de T+30s a T+90s:
+
+```bash
+podman run --rm \
+    -v "$ANALYSIS_REPO:/app" \
+    -v "$EXP_FILE:/data/experiment.tar.gz:ro" \
+    ghcr.io/khalilsantana/dataset-mentored-iot-2024 \
+    /app/scripts/server-analysis/experiment_analyzer.sh \
+    /data/experiment.tar.gz 180 30 90
+```
+
+## Como os valores são calculados
+
+- Cada pacote contribui com o comprimento total do quadro capturado (`frame
+  length`) para a soma do respectivo segundo. A vazão exibida é essa soma em
+  bytes/s multiplicada por 8 e dividida por 1.000.000. Como a captura inclui
+  tráfego nos dois sentidos, a série é agregada e não separa entrada de saída.
+- O resumo dos clientes combina as amostras de todos os arquivos
+  `results/client_metrics.csv` dos atores `client*`. Erros são respostas cujo
+  campo `delay (seconds)` não é numérico; as médias usam apenas as respostas
+  numéricas válidas. As faixas são `[0, ataque)`, `[ataque, fim)` e `[fim,
+  duração)`.
+- O gráfico usa o timestamp Unix do pacote para alinhar a captura ao início
+  do experimento, evitando dependência do fuso horário do host ou do
+  contêiner. Os dados anteriores ao marcador de início são descartados.

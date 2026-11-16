@@ -1,8 +1,6 @@
 #include <iostream>
 #include <fstream>
 #include <pcap.h>
-#include <ctime>
-#include <chrono>
 #include <iomanip>
 
 int main(int argc, char *argv[]) {
@@ -23,9 +21,6 @@ int main(int argc, char *argv[]) {
 
     struct pcap_pkthdr *header;
     const u_char *data;
-    struct tm *ltime;
-    char timestr[16];
-    time_t local_tv_sec;
 
     // Determine the size of the file for progress calculation
     std::ifstream file(argv[1], std::ifstream::ate | std::ifstream::binary);
@@ -34,24 +29,32 @@ int main(int argc, char *argv[]) {
 
     std::streamsize processedBytes = 0;
     std::streamsize dataChunkSize;
+    int lastProgress = -1;
 
-    // Read and process packets
-    while (int returnValue = pcap_next_ex(pcap, &header, &data) >= 0) {
-        // Convert the timestamp to readable format
-        local_tv_sec = header->ts.tv_sec;
-        ltime=localtime(&local_tv_sec);
-        strftime(timestr, sizeof timestr, "%H:%M:%S", ltime);
-
-        outputFile << timestr << "." << header->ts.tv_usec << "," << header->len << "\n";
+    int returnValue;
+    while ((returnValue = pcap_next_ex(pcap, &header, &data)) == 1) {
+        const double timestamp = header->ts.tv_sec + header->ts.tv_usec / 1'000'000.0;
+        outputFile << std::fixed << std::setprecision(6) << timestamp << "," << header->len << "\n";
 
         // Estimate the size of data processed
         dataChunkSize = sizeof(struct pcap_pkthdr) + header->caplen;
         processedBytes += dataChunkSize;
 
         // Calculate and display progress
-        float progress = (processedBytes * 100.0) / fileSize;
-        std::cout << "\rProgress: " << std::fixed << std::setprecision(2) << progress << "%";
-        std::cout.flush();
+        if (fileSize > 0) {
+            int progress = static_cast<int>((processedBytes * 100.0) / fileSize);
+            if (progress > lastProgress) {
+                std::cout << "\rProgress: " << progress << "%";
+                std::cout.flush();
+                lastProgress = progress;
+            }
+        }
+    }
+
+    if (returnValue == -1) {
+        std::cerr << "Error reading pcap file: " << pcap_geterr(pcap) << std::endl;
+        pcap_close(pcap);
+        return 1;
     }
 
     std::cout << "\nFinished processing packets.\n";
